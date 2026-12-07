@@ -2,6 +2,14 @@ import os
 import time
 import subprocess
 import asyncio
+import threading
+from http.server import HTTPServer, BaseHTTPRequestHandler
+
+try:
+    asyncio.get_event_loop()
+except RuntimeError:
+    asyncio.set_event_loop(asyncio.new_event_loop())
+
 from pyrogram import Client, filters
 from pyrogram.types import Message
 from pyrogram.errors import MessageNotModified, FloodWait
@@ -13,7 +21,24 @@ try:
 except ImportError:
     pass
 
-# --- আপনার ভেরিয়েবলসমূহ ---
+# --- Render হেলথ চেক ওয়েব সার্ভার ---
+class HealthCheckHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"Bot is running!")
+
+    def log_message(self, format, *args):
+        pass
+
+def run_health_server():
+    port = int(os.environ.get("PORT", 8080))
+    server = HTTPServer(("0.0.0.0", port), HealthCheckHandler)
+    server.serve_forever()
+
+threading.Thread(target=run_health_server, daemon=True).start()
+
+# --- আপনার ভেরিয়েবলসমূহ ---
 API_ID = "19234664"
 API_HASH = "29c2f3b3d115cf1b0231d816deb271f5"
 BOT_TOKEN = "8876597863:AAHs9QRv8q37xCOkZpLomVwB-qpNJFqR2MQ"
@@ -104,7 +129,7 @@ async def start(client, message):
         "🎬 **ব্যবহারবিধি:**\n"
         "১. আপনার ভিডিওগুলো একে একে পাঠান।\n"
         "২. সব পাঠানো হলে **Done** লিখুন।\n"
-        "৩. বট সব ভিডিওকে **একই রেজোলিউশনে লাইভ প্রোগ্রেস সহ** পারফেক্টলি জোড়া লাগিয়ে দেবে।\n\n"
+        "৩. বট সব ভিডিওকে **একই রেজোলিউশনে লাইভ প্রোগ্রেস সহ** পারফেক্টলি জোড়া লাগিয়ে দেবে।\n\n"
         "⚙️ **কমান্ড:**\n"
         "✏️ `/setname <নাম>` - ফাইলের নাম পরিবর্তন।\n"
         "❌ `/cancel` - প্রসেস বাতিল।"
@@ -122,7 +147,7 @@ async def set_name(client, message):
         if chat_id not in user_data: 
             user_data[chat_id] = {"files": [], "total_size": 0}
         user_data[chat_id]["filename"] = new_name
-        await message.reply_text(f"✅ ফাইলের নাম সেট করা হয়েছে: `{new_name}`")
+        await message.reply_text(f"✅ ফাইলের নাম সেট করা হয়েছে: `{new_name}`")
     else:
         await message.reply_text("উদাহরণ: `/setname My_Movie.mp4`")
 
@@ -135,7 +160,7 @@ async def cancel_process(client, message):
             if os.path.exists(path): 
                 os.remove(path)
         del user_data[chat_id]
-        await message.reply_text("❌ সব প্রসেস বাতিল করা হয়েছে।")
+        await message.reply_text("❌ সব প্রসেস বাতিল করা হয়েছে।")
     else:
         await message.reply_text("কোনো প্রসেস রানিং নেই।")
 
@@ -165,7 +190,7 @@ async def handle_video(client, message):
     remaining_mb = (MAX_LIMIT - user_data[chat_id]["total_size"]) / (1024 * 1024)
 
     await status_msg.edit_text(
-        f"✅ ভিডিও {len(user_data[chat_id]['files'])}টি যুক্ত হয়েছে।\n\n"
+        f"✅ ভিডিও {len(user_data[chat_id]['files'])}টি যুক্ত হয়েছে।\n\n"
         f"📊 মোট সাইজ: {used_mb:.2f} MB (খালি: {remaining_mb:.2f} MB)\n\n"
         f"পরের ভিডিও পাঠান অথবা মার্জ করতে **Done** লিখুন।"
     )
@@ -181,7 +206,7 @@ async def merge_videos_done(client, message):
     raw_files = user_data[chat_id]["files"]
     output_filename = user_data[chat_id].get("filename", f"merged_{chat_id}.mp4")
 
-    # মোট সময় বের করা
+    # মোট সময় বের করা
     total_duration = sum(get_video_duration(f) for f in raw_files)
     if total_duration <= 0:
         total_duration = 10
@@ -268,7 +293,7 @@ async def merge_videos_done(client, message):
                     progress_ui = (
                         f"⚙️ **ভিডিও কনভার্ট ও মার্জ হচ্ছে... (লাইভ)**\n\n"
                         f"{progress_blocks} {percent:.1f}%\n"
-                        f"⏱ সময়: `{format_time(current_secs)}` / `{format_time(total_duration)}`\n"
+                        f"⏱ সময়: `{format_time(current_secs)}` / `{format_time(total_duration)}`\n"
                         f"⚡ এনকোডিং স্পিড: `{speed_str}`\n"
                         f"🎬 মোট ভিডিও: {len(raw_files)}টি"
                     )
@@ -281,7 +306,7 @@ async def merge_videos_done(client, message):
         await proc.wait()
 
         if not os.path.exists(output_filename) or os.path.getsize(output_filename) == 0:
-            await status_msg.edit_text("❌ মার্জ ব্যর্থ হয়েছে! ভিডিও ফাইলগুলো ক্রাশড হতে পারে।")
+            await status_msg.edit_text("❌ মার্জ ব্যর্থ হয়েছে! ভিডিও ফাইলগুলো ক্রাশড হতে পারে।")
             return
 
         # ৩. আপলোড প্রসেস
@@ -294,11 +319,11 @@ async def merge_videos_done(client, message):
             duration=duration,
             thumb=user_data[chat_id].get("thumb"),
             caption=(
-                f"🎬 **মার্জ সম্পন্ন হয়েছে!**\n\n"
+                f"🎬 **মার্জ সম্পন্ন হয়েছে!**\n\n"
                 f"📁 মোট ভিডিও: {len(raw_files)}টি\n"
                 f"📐 রেজোলিউশন: 720p HD\n"
                 f"📊 সাইজ: {os.path.getsize(output_filename)/(1024*1024):.2f} MB\n"
-                f"⏱ ভিডিওর সময়: {format_time(duration)}"
+                f"⏱ ভিডিওর সময়: {format_time(duration)}"
             ),
             progress=progress_bar,
             progress_args=(status_msg, upload_start, "📤 আপলোড হচ্ছে...")
@@ -307,7 +332,7 @@ async def merge_videos_done(client, message):
         await status_msg.delete()
 
     except Exception as e:
-        await message.reply_text(f"❌ এরর দেখা দিয়েছে: {str(e)}")
+        await message.reply_text(f"❌ এরর দেখা দিয়েছে: {str(e)}")
 
     finally:
         # ফাইল ডিলিট ও ক্লিনআপ

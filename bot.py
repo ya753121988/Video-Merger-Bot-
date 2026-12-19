@@ -26,7 +26,13 @@ except RuntimeError:
     asyncio.set_event_loop(asyncio.new_event_loop())
 
 from pyrogram import Client, filters, idle
-from pyrogram.types import Message, InlineKeyboardMarkup, InlineKeyboardButton, CallbackQuery
+from pyrogram.types import (
+    Message,
+    InlineKeyboardMarkup,
+    InlineKeyboardButton,
+    CallbackQuery,
+    BotCommand,
+)
 from pyrogram.errors import MessageNotModified, FloodWait
 
 # হাই-স্পিড HTTP পিং এর জন্য aiohttp (না থাকলে urllib ব্যাকআপ কাজ করবে)
@@ -79,8 +85,7 @@ settings_lock = threading.Lock()
 
 uptime_urls = []
 user_settings_cache = {}
-user_uptime_input = set()
-user_wm_input = set()
+user_input_mode = {}  # chat_id -> "uptime" | "watermark" | "setname" | "setlog"
 
 progress_last_update = {}
 progress_in_flight = {}
@@ -95,6 +100,7 @@ if not os.path.exists("fonts"):
 def default_user_settings(chat_id):
     return {
         "chat_id": chat_id,
+        "mode": "pro",               # "pro" (সব অপশন) | "regular" (শুধু নাম + লোগো, অতি ফাস্ট)
         "filename": f"merged_{chat_id}.mp4",
         "resolution": "auto",        # auto, 360, 480, 720, 1080, 1440, 2160
         "fps": "auto",               # auto, 24, 30, 48, 60
@@ -104,6 +110,8 @@ def default_user_settings(chat_id):
         "watermark_color": "rainbow",   # rainbow, gold, cyan, red, green, pink, white
         "watermark_anim": "slide_float", # slide_float, pulse, float, static
         "thumb_file_id": None,
+        "log_channel": None,
+        "log_title": None,
     }
 
 
@@ -140,7 +148,6 @@ class DatabaseManager:
                 docs = list(self.db.uptime_urls.find({}, {"_id": 0}))
                 if docs:
                     return docs
-                # যদি MongoDB খালি থাকে এবং লোকাল JSON থাকে তবে মাইগ্রেট করবে
                 if os.path.exists(UPTIME_FILE):
                     with open(UPTIME_FILE, "r", encoding="utf-8") as f:
                         local_data = json.load(f)
@@ -163,15 +170,6 @@ class DatabaseManager:
             except Exception:
                 pass
         return []
-
-    def upsert_uptime(self, entry):
-        if self.connected:
-            try:
-                self.db.uptime_urls.update_one(
-                    {"id": entry["id"]}, {"$set": dict(entry)}, upsert=True
-                )
-            except Exception:
-                pass
 
     def bulk_sync_uptime(self, entries):
         if self.connected and entries:
@@ -258,7 +256,6 @@ def update_user_cfg(chat_id, **kwargs):
     cfg.update(kwargs)
     with settings_lock:
         user_settings_cache[chat_id] = dict(cfg)
-    # ব্যাকগ্রাউন্ডে MongoDB সেভ (বটের স্পিড স্লো হবে না)
     threading.Thread(
         target=db_manager.save_user_settings_sync, args=(chat_id, dict(cfg)), daemon=True
     ).start()
@@ -343,13 +340,15 @@ def ensure_session_data(chat_id):
     if chat_id not in user_data:
         local_thumb = f"downloads/thumb_{chat_id}.jpg"
         user_data[chat_id] = {
-            "files": [],  # list of {"msg_id": int, "path": str, "size": int}
+            "files": [],
             "total_size": 0,
             "thumb": local_thumb if os.path.exists(local_thumb) else None,
             "filename": cfg.get("filename", f"merged_{chat_id}.mp4"),
         }
     else:
-        user_data[chat_id]["filename"] = cfg.get("filename", user_data[chat_id].get("filename", f"merged_{chat_id}.mp4"))
+        user_data[chat_id]["filename"] = cfg.get(
+            "filename", user_data[chat_id].get("filename", f"merged_{chat_id}.mp4")
+        )
     return user_data[chat_id], cfg
 
 
@@ -391,7 +390,6 @@ def ensure_font_file():
             FONT_CACHE_PATH = p
             return p
 
-    # সিস্টেম ফন্ট ডিরেক্টরি স্ক্যান
     if os.path.exists("/usr/share/fonts"):
         for root, _, files in os.walk("/usr/share/fonts"):
             for fn in files:
@@ -400,7 +398,6 @@ def ensure_font_file():
                         FONT_CACHE_PATH = os.path.join(root, fn)
                         return FONT_CACHE_PATH
 
-    # কোনো ফন্ট না থাকলে অটো ডাউনলোড
     dl_font = "fonts/DejaVuSans-Bold.ttf"
     urls = [
         "https://github.com/dejavu-fonts/dejavu-fonts/raw/master/ttf/DejaVuSans-Bold.ttf",
@@ -472,7 +469,7 @@ def build_watermark_filter(in_label, out_label, cfg, out_w, out_h):
         x_expr = f"w-tw-{pad_px}+6*sin(t*2.4)"
         y_expr = f"{pad_px}+4*cos(t*2.4)"
         alpha_expr = "0.94"
-    else:  # static
+    else:
         x_expr = f"w-tw-{pad_px}"
         y_expr = f"{pad_px}"
         alpha_expr = "0.95"
@@ -677,7 +674,7 @@ def build_uptime_main_panel():
         f"🟢 **অনলাইন (UP):** `{up_count}` টি\n"
         f"🔴 **অফলাইন (DOWN):** `{down_count}` টি\n"
         f"⏳ **চেকিং:** `{checking_count}` টি\n\n"
-        "💡 **ব্যবহারবিধি:**\n"
+        "💡 **উদাহরণ / ব্যবহারবিধি:**\n"
         "• `/uptime https://example.com` লিখে সরাসরি আনলিমিটেড লিংক এড করুন।\n"
         "• `/detuptaime` দিয়ে সব লিংক সিলেক্ট করে ফুল লিংক, ডিটেইল ও ডিলিট করুন।"
     )
@@ -685,6 +682,7 @@ def build_uptime_main_panel():
         [InlineKeyboardButton("➕ নতুন লিংক এড করুন", callback_data="up_add")],
         [InlineKeyboardButton("📋 লিংক সিলেক্ট, ডিটেইল ও ডিলিট", callback_data="up_list:0")],
         [InlineKeyboardButton("🔄 স্ট্যাটাস রিফ্রেশ করুন", callback_data="up_refresh")],
+        [InlineKeyboardButton("📋 সব কমান্ড মেনু", callback_data="cmd_menu")],
     ])
     return text, buttons
 
@@ -780,15 +778,15 @@ def build_uptime_detail_panel(item_id, page=0):
     return text, buttons
 
 
-# --- সেটিংস ও ওয়াটারমার্ক UI প্যানেল ---
+# --- সেটিংস, রেগুলার মোড, লগ চ্যানেল ও কমান্ড মেনু UI ---
 RES_LABELS = {
     "auto": "অরিজিনাল (Auto)",
     "360": "360p",
     "480": "480p (SD)",
     "720": "720p (HD)",
     "1080": "1080p (Full HD)",
-    "1440": "1440p (2K)",
-    "2160": "2160p (4K)",
+    "1440": "2K (1440p)",
+    "2160": "4K (2160p)",
 }
 
 FPS_LABELS = {
@@ -824,25 +822,23 @@ ANIM_LABELS = {
 }
 
 
-def build_settings_panel(chat_id):
+def build_commands_menu_panel(chat_id):
     cfg = get_user_cfg(chat_id)
-    res_txt = RES_LABELS.get(cfg.get("resolution", "auto"), "Auto")
-    fps_txt = FPS_LABELS.get(cfg.get("fps", "auto"), "Auto")
-    qual_txt = QUAL_SETTINGS.get(cfg.get("quality", "balanced"), QUAL_SETTINGS["balanced"])[0]
-    mode_txt = "📐 Smart Fit (No Crop)" if cfg.get("screen_mode", "fit") == "fit" else "📺 Full Screen Fill (Crop)"
-    wm_txt = cfg.get("watermark_text") or "❌ সেট করা নেই"
+    mode_label = "🚀 Regular (শুধু নাম+লোগো, ফাস্ট)" if cfg.get("mode") == "regular" else "🎛 Pro (ফুল কাস্টম)"
+    log_txt = cfg.get("log_title") or cfg.get("log_channel") or "নেই"
 
     text = (
-        "⚙️ **ভিডিও কোয়ালিটি ও আউটপুট সেটিংস**\n\n"
-        f"📐 **রেজুলেশন:** `{res_txt}`\n"
-        f"🎞 **FPS (ফ্রেম রেট):** `{fps_txt}`\n"
-        f"💎 **কোয়ালিটি:** `{qual_txt}`\n"
-        f"🖥 **স্ক্রিন মোড:** `{mode_txt}`\n"
-        f"🏷 **ব্র্যান্ড ওয়াটারমার্ক:** `{wm_txt}`\n"
-        f"📁 **আউটপুট নাম:** `{cfg.get('filename')}`\n\n"
-        "👇 নিচের বাটন থেকে যেকোনো অপশন পরিবর্তন করুন (MongoDB তে অটো সেভ হবে):"
+        "📋 **বটের সকল কমান্ড ও বাটন কন্ট্রোল প্যানেল**\n\n"
+        f"⚡ **বর্তমান মোড:** `{mode_label}`\n"
+        f"📁 **ফাইলের নাম:** `{cfg.get('filename')}`\n"
+        f"📢 **লগ চ্যানেল:** `{log_txt}`\n\n"
+        "👇 নিচের যেকোনো বাটনে চাপ দিয়ে সরাসরি কমান্ড ওপেন করুন:"
     )
     buttons = InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("🚀 Regular মোড", callback_data="cmd_mode_regular"),
+            InlineKeyboardButton("🎛 Pro মোড", callback_data="cmd_mode_pro"),
+        ],
         [
             InlineKeyboardButton("📐 রেজুলেশন", callback_data="cfg_res_menu"),
             InlineKeyboardButton("🎞 FPS", callback_data="cfg_fps_menu"),
@@ -851,7 +847,72 @@ def build_settings_panel(chat_id):
             InlineKeyboardButton("💎 কোয়ালিটি", callback_data="cfg_qual_menu"),
             InlineKeyboardButton("🖥 স্ক্রিন মোড", callback_data="cfg_mode_menu"),
         ],
-        [InlineKeyboardButton("🏷 ব্র্যান্ড ওয়াটারমার্ক সেটিংস", callback_data="cfg_wm_menu")],
+        [
+            InlineKeyboardButton("🏷 ওয়াটারমার্ক", callback_data="cfg_wm_menu"),
+            InlineKeyboardButton("✏️ ফাইলের নাম", callback_data="cmd_setname_ask"),
+        ],
+        [
+            InlineKeyboardButton("📢 লগ চ্যানেল (/setlog)", callback_data="cmd_log_menu"),
+            InlineKeyboardButton("🗑 থাম্বেল মুছুন", callback_data="cmd_delthumb"),
+        ],
+        [
+            InlineKeyboardButton("🤖 আপটাইম (/uptime)", callback_data="up_home"),
+            InlineKeyboardButton("🔍 লিংক লিস্ট (/detuptaime)", callback_data="up_list:0"),
+        ],
+        [
+            InlineKeyboardButton("⚙️ সেটিংস", callback_data="cfg_main"),
+            InlineKeyboardButton("❌ বন্ধ করুন", callback_data="cfg_close"),
+        ],
+    ])
+    return text, buttons
+
+
+def build_settings_panel(chat_id):
+    cfg = get_user_cfg(chat_id)
+    mode = cfg.get("mode", "pro")
+    mode_txt = "🚀 Regular (শুধু নাম+লোগো, নো ফিল্টার)" if mode == "regular" else "🎛 Pro Mode (কাস্টম সেটিংস সক্রিয়)"
+    res_txt = RES_LABELS.get(cfg.get("resolution", "auto"), "Auto")
+    fps_txt = FPS_LABELS.get(cfg.get("fps", "auto"), "Auto")
+    qual_txt = QUAL_SETTINGS.get(cfg.get("quality", "balanced"), QUAL_SETTINGS["balanced"])[0]
+    screen_txt = "📐 Smart Fit (No Crop)" if cfg.get("screen_mode", "fit") == "fit" else "📺 Full Screen Fill (Crop)"
+    wm_txt = cfg.get("watermark_text") or "❌ সেট করা নেই"
+    log_txt = cfg.get("log_title") or (str(cfg.get("log_channel")) if cfg.get("log_channel") else "❌ সেট নেই")
+
+    text = (
+        "⚙️ **ভিডিও কোয়ালিটি ও আউটপুট সেটিংস**\n\n"
+        f"⚡ **মোড:** `{mode_txt}`\n"
+        f"📐 **রেজুলেশন:** `{res_txt}`\n"
+        f"🎞 **FPS (ফ্রেম রেট):** `{fps_txt}`\n"
+        f"💎 **কোয়ালিটি:** `{qual_txt}`\n"
+        f"🖥 **স্ক্রিন মোড:** `{screen_txt}`\n"
+        f"🏷 **ব্র্যান্ড ওয়াটারমার্ক:** `{wm_txt}`\n"
+        f"📁 **আউটপুট নাম:** `{cfg.get('filename')}`\n"
+        f"📢 **লগ চ্যানেল:** `{log_txt}`\n\n"
+        "👇 নিচের বাটন থেকে যেকোনো অপশন পরিবর্তন করুন (MongoDB তে অটো সেভ হবে):"
+    )
+    mode_toggle_btn = (
+        InlineKeyboardButton("🎛 Pro মোডে ফিরে যান", callback_data="cmd_mode_pro")
+        if mode == "regular"
+        else InlineKeyboardButton("🚀 Regular মোড (অতি ফাস্ট)", callback_data="cmd_mode_regular")
+    )
+    buttons = InlineKeyboardMarkup([
+        [mode_toggle_btn],
+        [
+            InlineKeyboardButton("📐 রেজুলেশন", callback_data="cfg_res_menu"),
+            InlineKeyboardButton("🎞 FPS", callback_data="cfg_fps_menu"),
+        ],
+        [
+            InlineKeyboardButton("💎 কোয়ালিটি", callback_data="cfg_qual_menu"),
+            InlineKeyboardButton("🖥 স্ক্রিন মোড", callback_data="cfg_mode_menu"),
+        ],
+        [
+            InlineKeyboardButton("🏷 ওয়াটারমার্ক", callback_data="cfg_wm_menu"),
+            InlineKeyboardButton("📢 লগ চ্যানেল", callback_data="cmd_log_menu"),
+        ],
+        [
+            InlineKeyboardButton("✏️ ফাইলের নাম", callback_data="cmd_setname_ask"),
+            InlineKeyboardButton("📋 সব কমান্ড", callback_data="cmd_menu"),
+        ],
         [InlineKeyboardButton("✅ সম্পন্ন / বন্ধ করুন", callback_data="cfg_close")],
     ])
     return text, buttons
@@ -868,7 +929,9 @@ def build_watermark_panel(chat_id):
         f"✍️ **বর্তমান ব্র্যান্ড নাম:** `{wm}`\n"
         f"🎨 **কালার:** `{col}`\n"
         f"✨ **এনিমেশন:** `{anim}`\n\n"
-        "💡 **কমান্ড:** `/addwatermark <নাম>` | `/delwatermark`"
+        "💡 **উদাহরণ / কমান্ড:**\n"
+        "• `/addwatermark FlixBox4u`\n"
+        "• `/delwatermark`"
     )
     buttons = InlineKeyboardMarkup([
         [
@@ -880,6 +943,33 @@ def build_watermark_panel(chat_id):
             InlineKeyboardButton("✨ এনিমেশন বাছাই", callback_data="cfg_wm_anim_menu"),
         ],
         [InlineKeyboardButton("🔙 মূল সেটিংস", callback_data="cfg_main")],
+    ])
+    return text, buttons
+
+
+def build_log_panel(chat_id):
+    cfg = get_user_cfg(chat_id)
+    log_ch = cfg.get("log_channel")
+    log_title = cfg.get("log_title")
+    status = f"✅ `{log_title}` (`{log_ch}`)" if log_ch else "❌ কোনো লগ চ্যানেল সেট করা নেই"
+
+    text = (
+        "📢 **লগ চ্যানেল সেটিংস (/setlog ও /dellog)**\n\n"
+        f"📡 **বর্তমান স্ট্যাটাস:** {status}\n\n"
+        "📌 **কাজ:** ভিডিও মার্জ হয়ে আপলোড হলে অটোমেটিক এই চ্যানেল/গ্রুপে সেভ হয়ে যাবে।\n\n"
+        "💡 **উদাহরণ (কমান্ড):**\n"
+        "• `/setlog -1001234567890`\n"
+        "• `/setlog @MyLogChannel`\n"
+        "• `/dellog` (লগ ডিলিট করতে)\n\n"
+        "⚠️ *(মনে রাখবেন: চ্যানেলে বটকে অবশ্যই Admin রাখতে হবে)*"
+    )
+    buttons = InlineKeyboardMarkup([
+        [InlineKeyboardButton("➕ লগ চ্যানেল সেট করুন", callback_data="cmd_setlog_ask")],
+        [InlineKeyboardButton("🗑 লগ চ্যানেল ডিলিট করুন", callback_data="cmd_dellog_ok")],
+        [
+            InlineKeyboardButton("⚙️ সেটিংস", callback_data="cfg_main"),
+            InlineKeyboardButton("📋 সব কমান্ড", callback_data="cmd_menu"),
+        ],
     ])
     return text, buttons
 
@@ -914,6 +1004,8 @@ def probe_video_info(file_path):
         "height": 720,
         "fps": 30.0,
         "has_audio": False,
+        "vcodec": "h264",
+        "acodec": "aac",
     }
     try:
         cmd = [
@@ -934,10 +1026,10 @@ def probe_video_info(file_path):
         for st in streams:
             ctype = st.get("codec_type")
             if ctype == "video":
+                info["vcodec"] = (st.get("codec_name") or "h264").lower()
                 w = int(st.get("width") or 1280)
                 h = int(st.get("height") or 720)
 
-                # রোটেশন মেটাডাটা চেক (মোবাইল পোর্ট্রেট ভিডিওর জন্য)
                 rot = 0
                 tags = st.get("tags") or {}
                 if "rotate" in tags:
@@ -958,7 +1050,6 @@ def probe_video_info(file_path):
                 info["width"] = max(2, (w // 2) * 2)
                 info["height"] = max(2, (h // 2) * 2)
 
-                # FPS হিসাব
                 fr_str = st.get("avg_frame_rate") or st.get("r_frame_rate") or "30/1"
                 if "/" in fr_str:
                     num, den = fr_str.split("/", 1)
@@ -979,14 +1070,11 @@ def probe_video_info(file_path):
 
             elif ctype == "audio":
                 info["has_audio"] = True
+                info["acodec"] = (st.get("codec_name") or "aac").lower()
 
     except Exception:
         pass
     return info
-
-
-def get_video_duration(file_path):
-    return max(1, int(probe_video_info(file_path)["duration"]))
 
 
 def compute_target_geometry(video_infos, cfg):
@@ -1005,7 +1093,6 @@ def compute_target_geometry(video_infos, cfg):
             out_w = target_short
             out_h = int(round(mh * (target_short / max(1, mw))))
 
-    # libx264 এর জন্য জোড় সংখ্যা বাধ্যতামূলক
     out_w = max(2, (out_w + 1) // 2 * 2)
     out_h = max(2, (out_h + 1) // 2 * 2)
 
@@ -1070,17 +1157,38 @@ async def progress_bar(current, total, status_msg, start_time, action):
         f"🚀 স্পিড: {speed_text} | ⏳ বাকি: {format_time(eta_secs)}"
     )
 
-    # ব্যাকগ্রাউন্ড টাস্কে এডিট করায় ডাউনলোড/আপলোড স্পিড ব্লক হবে না!
     progress_in_flight[msg_id] = True
     asyncio.create_task(_safe_edit_progress(status_msg, tmp, msg_id))
 
 
-# --- স্টার্ট কমান্ড ---
+# --- লগ চ্যানেল পার্সার হেল্পার ---
+async def resolve_and_save_log_channel(client, chat_id, target_raw, forwarded_chat=None):
+    if forwarded_chat is not None:
+        target = forwarded_chat.id
+    else:
+        t = target_raw.strip()
+        # https://t.me/username লিংক থেকে username বের করা
+        m = re.match(r"^https?://t\.me/([A-Za-z0-9_]+)$", t)
+        if m:
+            t = "@" + m.group(1)
+        if re.match(r"^-?\d+$", t):
+            target = int(t)
+        else:
+            if not t.startswith("@"):
+                t = "@" + t
+            target = t
+
+    chat_obj = await client.get_chat(target)
+    title = chat_obj.title or chat_obj.first_name or chat_obj.username or str(chat_obj.id)
+    update_user_cfg(chat_id, log_channel=chat_obj.id, log_title=title)
+    return chat_obj.id, title
+
+
+# --- স্টার্ট ও কমান্ড মেনু ---
 @app.on_message(filters.command("start"))
 async def start(client, message):
     chat_id = message.chat.id
-    user_uptime_input.discard(chat_id)
-    user_wm_input.discard(chat_id)
+    user_input_mode.pop(chat_id, None)
 
     old_thumb = None
     if chat_id in user_data:
@@ -1103,54 +1211,161 @@ async def start(client, message):
         "filename": cfg.get("filename", f"merged_{chat_id}.mp4"),
     }
 
+    mode_str = "🚀 Regular (শুধু নাম+লোগো, অতি ফাস্ট)" if cfg.get("mode") == "regular" else "🎛 Pro (রেজুলেশন/FPS/ওয়াটারমার্ক)"
     res_txt = RES_LABELS.get(cfg.get("resolution", "auto"), "Auto")
     fps_txt = FPS_LABELS.get(cfg.get("fps", "auto"), "Auto")
     wm_txt = cfg.get("watermark_text") or "নেই"
+    log_txt = cfg.get("log_title") or (str(cfg.get("log_channel")) if cfg.get("log_channel") else "নেই")
     db_status = "🟢 MongoDB Active" if db_manager.connected else "🟡 Local JSON"
-    speed_engine = "⚡ Turbo (TgCrypto ON)" if HAS_TGCRYPTO else "⚠️ Standard (tgcrypto ইনস্টল করলে স্পিড ১০x বাড়বে)"
+    speed_engine = "⚡ Turbo (TgCrypto ON)" if HAS_TGCRYPTO else "⚠️ Standard (tgcrypto নেই)"
 
     welcome_text = (
         "👋 **হাই-স্পিড ভিডিও মার্জার বটে স্বাগতম!**\n\n"
-        f"🗄 **ডাটাবেজ:** `{db_status}`\n"
-        f"🚀 **স্পিড ইঞ্জিন:** `{speed_engine}`\n"
-        f"📐 **সেটিংস:** `{res_txt}` | `{fps_txt}` | 🏷 ওয়াটারমার্ক: `{wm_txt}`\n\n"
+        f"🗄 **ডাটাবেজ:** `{db_status}` | 🚀 `{speed_engine}`\n"
+        f"⚡ **বর্তমান মোড:** `{mode_str}`\n"
+        f"📐 **Pro সেটিংস:** `{res_txt}` | `{fps_txt}` | 🏷 `{wm_txt}`\n"
+        f"📢 **লগ চ্যানেল:** `{log_txt}`\n\n"
         "🎬 **ব্যবহারবিধি:**\n"
         "১. আপনার ভিডিওগুলো একে একে (বা একসাথে ফরওয়ার্ড করে) পাঠান।\n"
         "২. (ঐচ্ছিক) যেকোনো **লোগো বা থাম্বেল ছবি** পাঠালে অটোমেটিক সেট হয়ে যাবে।\n"
-        "৩. সব পাঠানো হলে **Done** লিখুন।\n"
-        "৪. বট আপনার সেট করা **রেজুলেশন, FPS, কোয়ালিটি, ফুল স্ক্রিন ও অ্যানিমেটেড ব্র্যান্ড ওয়াটারমার্ক** সহ লাইভ প্রোগ্রেস দেখিয়ে মার্জ করে দেবে।\n\n"
-        "⚙️ **সব কমান্ড:**\n"
-        "🎛 `/settings` বা `/quality` - রেজুলেশন, FPS, কোয়ালিটি ও স্ক্রিন মোড সেট।\n"
-        "🏷 `/watermark` - ওয়াটারমার্ক কন্ট্রোল (কালার ও এনিমেশন)।\n"
-        "✍️ `/addwatermark <নাম>` - ব্র্যান্ডের নাম ওয়াটারমার্ক এড।\n"
-        "🗑 `/delwatermark` - ওয়াটারমার্ক ডিলিট।\n"
-        "✏️ `/setname <নাম>` - ফাইলের নাম পরিবর্তন।\n"
-        "🖼 `/delthumb` - সেট করা থাম্বেল মুছে ফেলা।\n"
-        "🤖 `/uptime` - আনলিমিটেড লিংক অটো আপটাইম রোবট (প্রতি ১০ সেকেন্ডে চেক)।\n"
-        "🔍 `/detuptaime` - ফুল লিংক, ডিটেইলস দেখা ও নির্দিষ্ট লিংক ডিলিট।\n"
-        "❌ `/cancel` - বর্তমান ভিডিও কিউ বাতিল।"
+        "৩. সব পাঠানো হলে **Done** লিখুন।\n\n"
+        "⚙️ **কমান্ডসমূহ:**\n"
+        "🚀 `/regular` - অতি দ্রুত মোড (শুধু নাম ও লোগো, নো FPS/কোয়ালিটি/ওয়াটারমার্ক)\n"
+        "🎛 `/pro` বা `/settings` - কাস্টম রেজুলেশন, FPS, কোয়ালিটি ও ওয়াটারমার্ক\n"
+        "🏷 `/watermark` | `/addwatermark` | `/delwatermark`\n"
+        "✏️ `/setname` | 🖼 `/delthumb` | 📢 `/setlog` | 🗑 `/dellog`\n"
+        "🤖 `/uptime` | 🔍 `/detuptaime` | 📋 `/commands` | ❌ `/cancel`"
     )
     buttons = InlineKeyboardMarkup([
         [
-            InlineKeyboardButton("⚙️ কোয়ালিটি / রেজুলেশন / FPS", callback_data="cfg_main"),
+            InlineKeyboardButton("🚀 Regular মোড (অতি ফাস্ট)", callback_data="cmd_mode_regular"),
+            InlineKeyboardButton("🎛 Pro সেটিংস", callback_data="cfg_main"),
+        ],
+        [
             InlineKeyboardButton("🏷 ওয়াটারমার্ক", callback_data="cfg_wm_menu"),
-        ]
+            InlineKeyboardButton("📢 লগ চ্যানেল (/setlog)", callback_data="cmd_log_menu"),
+        ],
+        [
+            InlineKeyboardButton("🤖 আপটাইম রোবট", callback_data="up_home"),
+            InlineKeyboardButton("📋 সব কমান্ড বাটন", callback_data="cmd_menu"),
+        ],
     ])
     await message.reply_text(welcome_text, reply_markup=buttons)
+
+
+@app.on_message(filters.command(["commands", "help"]))
+async def commands_menu_handler(client, message):
+    chat_id = message.chat.id
+    user_input_mode.pop(chat_id, None)
+    text, buttons = build_commands_menu_panel(chat_id)
+    await message.reply_text(text, reply_markup=buttons)
+
+
+# --- /regular এবং /pro কমান্ড ---
+@app.on_message(filters.command("regular"))
+async def regular_mode_command(client, message):
+    chat_id = message.chat.id
+    user_input_mode.pop(chat_id, None)
+    cfg = update_user_cfg(chat_id, mode="regular")
+    sess, _ = ensure_session_data(chat_id)
+    has_thumb = (sess.get("thumb") and os.path.exists(sess["thumb"])) or bool(cfg.get("thumb_file_id"))
+
+    await message.reply_text(
+        "🚀 **Regular মোড চালু করা হয়েছে! (সুপার ফাস্ট)**\n\n"
+        "✅ **যা বসবে:** শুধু আপনার সেট করা **ফাইলের নাম** ও **থাম্বেল/লোগো**।\n"
+        "🚫 **যা থাকবে না:** কোনো ওয়াটারমার্ক, FPS পরিবর্তন, বা ভারী কোয়ালিটি ফিল্টার বসবে না।\n"
+        "⚡ **স্পিড:** একই ফরম্যাটের ভিডিওতে Stream Copy (`-c copy`) হওয়ায় কয়েক সেকেন্ডেই মার্জ সম্পন্ন হবে!\n\n"
+        f"📁 **ফাইলের নাম:** `{cfg.get('filename')}`\n"
+        f"🖼 **লোগো/থাম্বেল:** {'✅ সেট আছে' if has_thumb else 'নেই (ছবি পাঠালে অটো সেট হবে)'}",
+        reply_markup=InlineKeyboardMarkup([
+            [
+                InlineKeyboardButton("✏️ ফাইলের নাম সেট", callback_data="cmd_setname_ask"),
+                InlineKeyboardButton("🎛 Pro মোডে যান", callback_data="cmd_mode_pro"),
+            ],
+            [InlineKeyboardButton("📋 সব কমান্ড মেনু", callback_data="cmd_menu")],
+        ])
+    )
+
+
+@app.on_message(filters.command("pro"))
+async def pro_mode_command(client, message):
+    chat_id = message.chat.id
+    user_input_mode.pop(chat_id, None)
+    update_user_cfg(chat_id, mode="pro")
+    text, buttons = build_settings_panel(chat_id)
+    await message.reply_text(f"🎛 **Pro মোড চালু করা হয়েছে!**\n\n{text}", reply_markup=buttons)
+
+
+# --- /setlog এবং /dellog কমান্ড ---
+@app.on_message(filters.command("setlog"))
+async def set_log_command(client, message):
+    chat_id = message.chat.id
+    user_input_mode.pop(chat_id, None)
+
+    if len(message.command) > 1:
+        raw_arg = message.text.split(None, 1)[1].strip()
+        wait_msg = await message.reply_text("⏳ লগ চ্যানেল যাচাই করা হচ্ছে...")
+        try:
+            ch_id, title = await resolve_and_save_log_channel(client, chat_id, raw_arg)
+            await wait_msg.edit_text(
+                f"✅ **লগ চ্যানেল সফলভাবে সেট হয়েছে!**\n\n"
+                f"📢 **চ্যানেল:** `{title}`\n"
+                f"🆔 **ID:** `{ch_id}`\n\n"
+                "এখন থেকে মার্জ করা প্রতিটি ফাইল অটোমেটিক এই চ্যানেলে জমা হবে।",
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("🗑 লগ ডিলিট করুন", callback_data="cmd_dellog_ok")],
+                    [InlineKeyboardButton("📋 সব কমান্ড মেনু", callback_data="cmd_menu")],
+                ])
+            )
+        except Exception as e:
+            await wait_msg.edit_text(
+                f"❌ **লগ চ্যানেল সেট করা যায়নি!**\nকারণ: `{e}`\n\n"
+                "💡 নিশ্চিত করুন বটটি ওই চ্যানেল/গ্রুপে **Admin** আছে এবং সঠিক ID বা `@username` দিয়েছেন।\n"
+                "উদাহরণ: `/setlog -1001234567890` বা `/setlog @MyChannel`"
+            )
+    else:
+        text, buttons = build_log_panel(chat_id)
+        await message.reply_text(text, reply_markup=buttons)
+
+
+@app.on_message(filters.command("dellog"))
+async def delete_log_command(client, message):
+    chat_id = message.chat.id
+    user_input_mode.pop(chat_id, None)
+    cfg = get_user_cfg(chat_id)
+    if cfg.get("log_channel"):
+        update_user_cfg(chat_id, log_channel=None, log_title=None)
+        await message.reply_text(
+            "🗑 **লগ চ্যানেল ডিলিট করা হয়েছে!** এখন থেকে মার্জ করা ফাইল লগ চ্যানেলে পাঠানো হবে না।",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("➕ নতুন লগ চ্যানেল সেট করুন", callback_data="cmd_setlog_ask")]
+            ])
+        )
+    else:
+        await message.reply_text(
+            "❌ কোনো লগ চ্যানেল সেট করা নেই।\n\n"
+            "💡 **উদাহরণ:** `/setlog -1001234567890` অথবা `/setlog @MyChannel`",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("➕ লগ চ্যানেল সেট করুন", callback_data="cmd_setlog_ask")]
+            ])
+        )
 
 
 # --- সেটিংস, রেজুলেশন, FPS ও ওয়াটারমার্ক কমান্ডসমূহ ---
 @app.on_message(filters.command(["settings", "quality", "res", "fps"]))
 async def settings_command(client, message):
     chat_id = message.chat.id
-    user_uptime_input.discard(chat_id)
-    user_wm_input.discard(chat_id)
+    user_input_mode.pop(chat_id, None)
     cmd = message.command[0].lower()
 
     if cmd == "res":
         cfg = get_user_cfg(chat_id)
         kb = _build_res_keyboard(cfg.get("resolution", "auto"))
-        await message.reply_text("📐 **আউটপুট ভিডিও রেজুলেশন সিলেক্ট করুন:**\n*(ভিডিও পোর্ট্রেট বা ল্যান্ডস্কেপ যেভাবে আছে, অটো সেভাবেই ফুল স্ক্রিন হবে)*", reply_markup=kb)
+        await message.reply_text(
+            "📐 **আউটপুট ভিডিও রেজুলেশন সিলেক্ট করুন:**\n"
+            "*(ভিডিও পোর্ট্রেট বা ল্যান্ডস্কেপ যেভাবে আছে, অটো সেভাবেই ফুল স্ক্রিন হবে)*",
+            reply_markup=kb
+        )
         return
     if cmd == "fps":
         cfg = get_user_cfg(chat_id)
@@ -1165,14 +1380,12 @@ async def settings_command(client, message):
 @app.on_message(filters.command(["watermark", "addwatermark", "setwatermark"]))
 async def watermark_command(client, message):
     chat_id = message.chat.id
-    user_uptime_input.discard(chat_id)
-    user_wm_input.discard(chat_id)
+    user_input_mode.pop(chat_id, None)
+    cmd = message.command[0].lower()
 
     if len(message.command) > 1:
-        wm_text = message.text.split(None, 1)[1].strip()
-        if len(wm_text) > 50:
-            wm_text = wm_text[:50]
-        update_user_cfg(chat_id, watermark_text=wm_text)
+        wm_text = message.text.split(None, 1)[1].strip()[:50]
+        update_user_cfg(chat_id, watermark_text=wm_text, mode="pro")
         text, buttons = build_watermark_panel(chat_id)
         await message.reply_text(
             f"✅ **ব্র্যান্ড ওয়াটারমার্ক সেট হয়েছে:** `{wm_text}`\n\n{text}",
@@ -1180,19 +1393,37 @@ async def watermark_command(client, message):
         )
     else:
         text, buttons = build_watermark_panel(chat_id)
-        await message.reply_text(text, reply_markup=buttons)
+        if cmd in ("addwatermark", "setwatermark"):
+            await message.reply_text(
+                "💡 **খালি কমান্ড! ওয়াটারমার্ক সেট করার উদাহরণ:**\n"
+                f"• `/{cmd} FlixBox4u`\n"
+                f"• `/{cmd} @MyChannel`\n\n{text}",
+                reply_markup=buttons
+            )
+        else:
+            await message.reply_text(text, reply_markup=buttons)
 
 
 @app.on_message(filters.command("delwatermark"))
 async def delete_watermark_command(client, message):
     chat_id = message.chat.id
-    user_wm_input.discard(chat_id)
+    user_input_mode.pop(chat_id, None)
     cfg = get_user_cfg(chat_id)
     if cfg.get("watermark_text"):
         update_user_cfg(chat_id, watermark_text="")
-        await message.reply_text("🗑 **ব্র্যান্ড ওয়াটারমার্ক ডিলিট করা হয়েছে!** এখন থেকে ভিডিওতে কোনো ওয়াটারমার্ক আসবে না।")
+        await message.reply_text(
+            "🗑 **ব্র্যান্ড ওয়াটারমার্ক ডিলিট করা হয়েছে!** এখন থেকে ভিডিওতে কোনো ওয়াটারমার্ক আসবে না।",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("🏷 ওয়াটারমার্ক মেনু", callback_data="cfg_wm_menu")]
+            ])
+        )
     else:
-        await message.reply_text("কোনো ব্র্যান্ড ওয়াটারমার্ক সেট করা নেই।")
+        await message.reply_text(
+            "কোনো ব্র্যান্ড ওয়াটারমার্ক সেট করা নেই।\n\n💡 **এড করার উদাহরণ:** `/addwatermark FlixBox4u`",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("✍️ ওয়াটারমার্ক এড করুন", callback_data="cfg_wm_set")]
+            ])
+        )
 
 
 def _build_res_keyboard(cur):
@@ -1267,6 +1498,116 @@ def _build_wm_anim_keyboard(cur):
     return InlineKeyboardMarkup(rows)
 
 
+# --- কমান্ড বাটন কলব্যাক (cmd_*) ---
+@app.on_callback_query(filters.regex("^cmd_"))
+async def handle_command_callbacks(client, callback_query: CallbackQuery):
+    data = callback_query.data
+    chat_id = callback_query.message.chat.id
+
+    try:
+        if data == "cmd_menu":
+            user_input_mode.pop(chat_id, None)
+            text, buttons = build_commands_menu_panel(chat_id)
+            await callback_query.message.edit_text(text, reply_markup=buttons)
+            await callback_query.answer()
+
+        elif data == "cmd_mode_regular":
+            user_input_mode.pop(chat_id, None)
+            update_user_cfg(chat_id, mode="regular")
+            await callback_query.answer("🚀 Regular মোড চালু! (শুধু নাম+লোগো, অতি ফাস্ট)", show_alert=True)
+            text, buttons = build_settings_panel(chat_id)
+            await callback_query.message.edit_text(text, reply_markup=buttons)
+
+        elif data == "cmd_mode_pro":
+            user_input_mode.pop(chat_id, None)
+            update_user_cfg(chat_id, mode="pro")
+            await callback_query.answer("🎛 Pro মোড চালু হয়েছে!", show_alert=False)
+            text, buttons = build_settings_panel(chat_id)
+            await callback_query.message.edit_text(text, reply_markup=buttons)
+
+        elif data == "cmd_setname_ask":
+            user_input_mode[chat_id] = "setname"
+            cfg = get_user_cfg(chat_id)
+            await callback_query.message.edit_text(
+                "✏️ **আউটপুট ফাইলের নতুন নাম পাঠান:**\n\n"
+                f"📁 **বর্তমান নাম:** `{cfg.get('filename')}`\n"
+                "💡 **উদাহরণ:** `My_Movie_HD.mp4` বা `FlixBox4u_Ep1`\n"
+                "*(এখন সরাসরি নাম লিখে মেসেজ পাঠান)*",
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("🔙 বাতিল / ফিরে যান", callback_data="cfg_main")]
+                ])
+            )
+            await callback_query.answer()
+
+        elif data == "cmd_log_menu":
+            user_input_mode.pop(chat_id, None)
+            text, buttons = build_log_panel(chat_id)
+            await callback_query.message.edit_text(text, reply_markup=buttons)
+            await callback_query.answer()
+
+        elif data == "cmd_setlog_ask":
+            user_input_mode[chat_id] = "setlog"
+            await callback_query.message.edit_text(
+                "📢 **লগ চ্যানেল / গ্রুপ সেট করুন:**\n\n"
+                "চ্যানেলের ID বা ইউজারনেম পাঠান, অথবা চ্যানেল থেকে যেকোনো একটি মেসেজ এখানে ফরওয়ার্ড করুন!\n\n"
+                "💡 **উদাহরণ:**\n"
+                "• `-1001234567890`\n"
+                "• `@MyLogChannel`\n\n"
+                "⚠️ *(বটকে অবশ্যই ওই চ্যানেল/গ্রুপে Admin রাখতে হবে)*",
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("🔙 বাতিল / ফিরে যান", callback_data="cmd_log_menu")]
+                ])
+            )
+            await callback_query.answer()
+
+        elif data == "cmd_dellog_ok":
+            user_input_mode.pop(chat_id, None)
+            cfg = get_user_cfg(chat_id)
+            if cfg.get("log_channel"):
+                update_user_cfg(chat_id, log_channel=None, log_title=None)
+                await callback_query.answer("🗑 লগ চ্যানেল ডিলিট হয়েছে!", show_alert=True)
+            else:
+                await callback_query.answer("কোনো লগ চ্যানেল সেট করা ছিল না।", show_alert=True)
+            text, buttons = build_log_panel(chat_id)
+            await callback_query.message.edit_text(text, reply_markup=buttons)
+
+        elif data == "cmd_delthumb":
+            cfg = get_user_cfg(chat_id)
+            removed = False
+            if chat_id in user_data and user_data[chat_id].get("thumb"):
+                tp = user_data[chat_id]["thumb"]
+                if tp and os.path.exists(tp):
+                    try:
+                        os.remove(tp)
+                    except Exception:
+                        pass
+                user_data[chat_id]["thumb"] = None
+                removed = True
+            lt = f"downloads/thumb_{chat_id}.jpg"
+            if os.path.exists(lt):
+                try:
+                    os.remove(lt)
+                except Exception:
+                    pass
+                removed = True
+            if cfg.get("thumb_file_id"):
+                update_user_cfg(chat_id, thumb_file_id=None)
+                removed = True
+            await callback_query.answer(
+                "🗑 থাম্বেল মুছে ফেলা হয়েছে!" if removed else "কোনো থাম্বেল সেট করা নেই।",
+                show_alert=True
+            )
+
+    except MessageNotModified:
+        await callback_query.answer()
+    except Exception as e:
+        try:
+            await callback_query.answer(f"এরর: {str(e)[:80]}", show_alert=True)
+        except Exception:
+            pass
+
+
+# --- সেটিংস ও ওয়াটারমার্ক কলব্যাক (cfg_*) ---
 @app.on_callback_query(filters.regex("^cfg_"))
 async def handle_config_callbacks(client, callback_query: CallbackQuery):
     data = callback_query.data
@@ -1274,13 +1615,13 @@ async def handle_config_callbacks(client, callback_query: CallbackQuery):
 
     try:
         if data == "cfg_close":
-            user_wm_input.discard(chat_id)
+            user_input_mode.pop(chat_id, None)
             await callback_query.message.delete()
             await callback_query.answer()
             return
 
         if data == "cfg_main":
-            user_wm_input.discard(chat_id)
+            user_input_mode.pop(chat_id, None)
             text, buttons = build_settings_panel(chat_id)
             await callback_query.message.edit_text(text, reply_markup=buttons)
             await callback_query.answer()
@@ -1296,7 +1637,7 @@ async def handle_config_callbacks(client, callback_query: CallbackQuery):
 
         elif data.startswith("cfg_res:"):
             val = data.split(":", 1)[1]
-            update_user_cfg(chat_id, resolution=val)
+            update_user_cfg(chat_id, resolution=val, mode="pro")
             await callback_query.answer(f"✅ রেজুলেশন সেট: {RES_LABELS.get(val, val)}")
             text, buttons = build_settings_panel(chat_id)
             await callback_query.message.edit_text(text, reply_markup=buttons)
@@ -1311,7 +1652,7 @@ async def handle_config_callbacks(client, callback_query: CallbackQuery):
 
         elif data.startswith("cfg_fps:"):
             val = data.split(":", 1)[1]
-            update_user_cfg(chat_id, fps=val)
+            update_user_cfg(chat_id, fps=val, mode="pro")
             await callback_query.answer(f"✅ FPS সেট: {FPS_LABELS.get(val, val)}")
             text, buttons = build_settings_panel(chat_id)
             await callback_query.message.edit_text(text, reply_markup=buttons)
@@ -1326,7 +1667,7 @@ async def handle_config_callbacks(client, callback_query: CallbackQuery):
 
         elif data.startswith("cfg_qual:"):
             val = data.split(":", 1)[1]
-            update_user_cfg(chat_id, quality=val)
+            update_user_cfg(chat_id, quality=val, mode="pro")
             await callback_query.answer(f"✅ কোয়ালিটি সেট: {QUAL_SETTINGS[val][0]}")
             text, buttons = build_settings_panel(chat_id)
             await callback_query.message.edit_text(text, reply_markup=buttons)
@@ -1343,24 +1684,23 @@ async def handle_config_callbacks(client, callback_query: CallbackQuery):
 
         elif data.startswith("cfg_mode:"):
             val = data.split(":", 1)[1]
-            update_user_cfg(chat_id, screen_mode=val)
+            update_user_cfg(chat_id, screen_mode=val, mode="pro")
             await callback_query.answer("✅ স্ক্রিন মোড আপডেট হয়েছে!")
             text, buttons = build_settings_panel(chat_id)
             await callback_query.message.edit_text(text, reply_markup=buttons)
 
         elif data == "cfg_wm_menu":
-            user_wm_input.discard(chat_id)
+            user_input_mode.pop(chat_id, None)
             text, buttons = build_watermark_panel(chat_id)
             await callback_query.message.edit_text(text, reply_markup=buttons)
             await callback_query.answer()
 
         elif data == "cfg_wm_set":
-            user_uptime_input.discard(chat_id)
-            user_wm_input.add(chat_id)
+            user_input_mode[chat_id] = "watermark"
             await callback_query.message.edit_text(
                 "✍️ **আপনার ব্র্যান্ড বা চ্যানেলের নাম পাঠান:**\n\n"
                 "এটি ভিডিওর **উপরে ডান কোনায়** কালার ও এনিমেশন সহ যুক্ত হবে।\n"
-                "উদাহরণ: `@MyBrandTV` বা `AKASH STUDIO`",
+                "💡 **উদাহরণ:** `FlixBox4u` বা `@MyBrandTV`",
                 reply_markup=InlineKeyboardMarkup([
                     [InlineKeyboardButton("🔙 বাতিল / ফিরে যান", callback_data="cfg_wm_menu")]
                 ])
@@ -1368,7 +1708,7 @@ async def handle_config_callbacks(client, callback_query: CallbackQuery):
             await callback_query.answer()
 
         elif data == "cfg_wm_del":
-            user_wm_input.discard(chat_id)
+            user_input_mode.pop(chat_id, None)
             update_user_cfg(chat_id, watermark_text="")
             await callback_query.answer("🗑 ওয়াটারমার্ক মুছে ফেলা হয়েছে!", show_alert=True)
             text, buttons = build_watermark_panel(chat_id)
@@ -1384,7 +1724,7 @@ async def handle_config_callbacks(client, callback_query: CallbackQuery):
 
         elif data.startswith("cfg_wm_color:"):
             val = data.split(":", 1)[1]
-            update_user_cfg(chat_id, watermark_color=val)
+            update_user_cfg(chat_id, watermark_color=val, mode="pro")
             await callback_query.answer(f"🎨 কালার সেট: {COLOR_LABELS.get(val, val)}")
             text, buttons = build_watermark_panel(chat_id)
             await callback_query.message.edit_text(text, reply_markup=buttons)
@@ -1399,13 +1739,13 @@ async def handle_config_callbacks(client, callback_query: CallbackQuery):
 
         elif data.startswith("cfg_wm_anim:"):
             val = data.split(":", 1)[1]
-            update_user_cfg(chat_id, watermark_anim=val)
+            update_user_cfg(chat_id, watermark_anim=val, mode="pro")
             await callback_query.answer(f"✨ এনিমেশন সেট: {ANIM_LABELS.get(val, val)}")
             text, buttons = build_watermark_panel(chat_id)
             await callback_query.message.edit_text(text, reply_markup=buttons)
 
         elif data == "cfg_merge_now":
-            await callback_query.answer("⚡ মার্জ শুরু হচ্ছে...")
+            await callback_query.answer("⚡ প্রসেসিং শুরু হচ্ছে...")
             await run_merge_process(client, callback_query.message, chat_id, allow_single=True)
 
     except MessageNotModified:
@@ -1417,47 +1757,43 @@ async def handle_config_callbacks(client, callback_query: CallbackQuery):
             pass
 
 
-# --- ওয়াটারমার্ক টেক্সট ইনপুট হ্যান্ডলার ---
-@app.on_message(
-    filters.text
-    & filters.create(lambda _, __, m: bool(m.chat and m.chat.id in user_wm_input))
-    & ~filters.regex("(?i)^done$")
-    & ~filters.regex("^/")
-)
-async def handle_watermark_text_input(client, message):
-    chat_id = message.chat.id
-    user_wm_input.discard(chat_id)
-    wm_text = message.text.strip()[:50]
-    update_user_cfg(chat_id, watermark_text=wm_text)
-    text, buttons = build_watermark_panel(chat_id)
-    await message.reply_text(
-        f"✅ **ওয়াটারমার্ক সফলভাবে যুক্ত হয়েছে:** `{wm_text}`\n\n{text}",
-        reply_markup=buttons
-    )
-
-
 # --- নাম সেট করা ---
 @app.on_message(filters.command("setname"))
 async def set_name(client, message):
     chat_id = message.chat.id
+    user_input_mode.pop(chat_id, None)
+
     if len(message.command) > 1:
         new_name = message.text.split(None, 1)[1].strip()
-        # অবৈধ ফাইল ক্যারেক্টার ক্লিন করা
         new_name = re.sub(r'[\\/:*?"<>|]', "_", new_name)
         if not new_name.lower().endswith(".mp4"):
             new_name += ".mp4"
         update_user_cfg(chat_id, filename=new_name)
         sess, _ = ensure_session_data(chat_id)
         sess["filename"] = new_name
-        await message.reply_text(f"✅ ফাইলের নাম সেট করা হয়েছে: `{new_name}`")
+        await message.reply_text(
+            f"✅ ফাইলের নাম সেট করা হয়েছে: `{new_name}`",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("⚙️ সেটিংস মেনু", callback_data="cfg_main")]
+            ])
+        )
     else:
-        await message.reply_text("উদাহরণ: `/setname My_Movie.mp4`")
+        cfg = get_user_cfg(chat_id)
+        await message.reply_text(
+            "✏️ **ফাইলের নাম সেট করার নিয়ম:**\n\n"
+            f"📁 **বর্তমান নাম:** `{cfg.get('filename')}`\n"
+            "💡 **উদাহরণ:** `/setname My_Movie.mp4`",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("✍️ বাটন দিয়ে নাম লিখুন", callback_data="cmd_setname_ask")]
+            ])
+        )
 
 
 # --- থাম্বেল রিমুভ কমান্ড ---
 @app.on_message(filters.command("delthumb"))
 async def delete_thumb(client, message):
     chat_id = message.chat.id
+    user_input_mode.pop(chat_id, None)
     cfg = get_user_cfg(chat_id)
     had_thumb = False
 
@@ -1486,15 +1822,14 @@ async def delete_thumb(client, message):
     if had_thumb:
         await message.reply_text("🗑 সেট করা থাম্বেল / লোগো মুছে ফেলা হয়েছে।")
     else:
-        await message.reply_text("কোনো থাম্বেল সেট করা নেই।")
+        await message.reply_text("কোনো থাম্বেল সেট করা নেই। (যেকোনো ছবি পাঠালে অটো সেট হবে)")
 
 
 # --- বাতিল করা ---
 @app.on_message(filters.command("cancel"))
 async def cancel_process(client, message):
     chat_id = message.chat.id
-    user_uptime_input.discard(chat_id)
-    user_wm_input.discard(chat_id)
+    user_input_mode.pop(chat_id, None)
 
     if chat_id in user_data:
         for item in user_data[chat_id].get("files", []):
@@ -1551,8 +1886,17 @@ def is_video_document(_, __, message):
 @app.on_message(filters.photo | filters.create(is_image_document))
 async def handle_thumbnail(client, message):
     chat_id = message.chat.id
-    sess, _ = ensure_session_data(chat_id)
+    # লগ চ্যানেল ফরওয়ার্ড মোডে ছবি আসলে
+    if user_input_mode.get(chat_id) == "setlog" and message.forward_from_chat:
+        user_input_mode.pop(chat_id, None)
+        try:
+            ch_id, title = await resolve_and_save_log_channel(client, chat_id, "", forwarded_chat=message.forward_from_chat)
+            await message.reply_text(f"✅ **লগ চ্যানেল সেট হয়েছে:** `{title}` (`{ch_id}`)")
+        except Exception as e:
+            await message.reply_text(f"❌ লগ চ্যানেল সেট হয়নি: `{e}`")
+        return
 
+    sess, _ = ensure_session_data(chat_id)
     status_msg = await message.reply_text("🖼 থাম্বেল / লোগো সেট করা হচ্ছে...", quote=True)
     raw_thumb = f"downloads/raw_thumb_{chat_id}_{int(time.time())}"
     final_thumb = f"downloads/thumb_{chat_id}.jpg"
@@ -1576,7 +1920,7 @@ async def handle_thumbnail(client, message):
 
         await status_msg.edit_text(
             "✅ **থাম্বেল / লোগো অটোমেটিক সেট হয়ে গেছে!**\n\n"
-            "🎬 এখন ভিডিও মার্জ করলে এই থাম্বেলটি অটো যুক্ত হবে (MongoDB তেও সেভ হয়েছে)।\n"
+            "🎬 এখন ভিডিও মার্জ করলে (Regular বা Pro উভয় মোডে) এই থাম্বেলটি অটো যুক্ত হবে।\n"
             "🔄 পরিবর্তন করতে চাইলে নতুন আরেকটি ছবি পাঠান, অথবা মুছতে `/delthumb` লিখুন।"
         )
     except Exception as e:
@@ -1652,8 +1996,7 @@ async def add_urls_and_notify(message_or_target, raw_text, chat_id, edit_msg=Non
 @app.on_message(filters.command("uptime"))
 async def uptime_command(client, message):
     chat_id = message.chat.id
-    user_uptime_input.discard(chat_id)
-    user_wm_input.discard(chat_id)
+    user_input_mode.pop(chat_id, None)
 
     if len(message.command) > 1:
         raw_text = message.text.split(None, 1)[1]
@@ -1667,8 +2010,7 @@ async def uptime_command(client, message):
 @app.on_message(filters.command(["detuptaime", "detuptime", "deluptime"]))
 async def detail_uptime_command(client, message):
     chat_id = message.chat.id
-    user_uptime_input.discard(chat_id)
-    user_wm_input.discard(chat_id)
+    user_input_mode.pop(chat_id, None)
 
     if len(message.command) > 1:
         query = message.text.split(None, 1)[1].strip()
@@ -1690,17 +2032,63 @@ async def detail_uptime_command(client, message):
     await message.reply_text(text, reply_markup=buttons)
 
 
+# --- ডাইনামিক টেক্সট ইনপুট হ্যান্ডলার (uptime / watermark / setname / setlog) ---
 @app.on_message(
     filters.text
-    & filters.create(lambda _, __, m: bool(m.chat and m.chat.id in user_uptime_input))
+    & filters.create(lambda _, __, m: bool(m.chat and m.chat.id in user_input_mode))
     & ~filters.regex("(?i)^done$")
     & ~filters.regex("^/")
 )
-async def handle_uptime_text_input(client, message):
+async def handle_dynamic_text_input(client, message):
     chat_id = message.chat.id
-    user_uptime_input.discard(chat_id)
-    wait_msg = await message.reply_text("⏳ লিংকগুলো চেক করে আপটাইম রোবটে যুক্ত করা হচ্ছে...")
-    await add_urls_and_notify(message, message.text, chat_id, edit_msg=wait_msg)
+    mode = user_input_mode.pop(chat_id, None)
+
+    if mode == "uptime":
+        wait_msg = await message.reply_text("⏳ লিংকগুলো চেক করে আপটাইম রোবটে যুক্ত করা হচ্ছে...")
+        await add_urls_and_notify(message, message.text, chat_id, edit_msg=wait_msg)
+
+    elif mode == "watermark":
+        wm_text = message.text.strip()[:50]
+        update_user_cfg(chat_id, watermark_text=wm_text, mode="pro")
+        text, buttons = build_watermark_panel(chat_id)
+        await message.reply_text(
+            f"✅ **ওয়াটারমার্ক সফলভাবে যুক্ত হয়েছে:** `{wm_text}`\n\n{text}",
+            reply_markup=buttons
+        )
+
+    elif mode == "setname":
+        new_name = re.sub(r'[\\/:*?"<>|]', "_", message.text.strip())
+        if not new_name.lower().endswith(".mp4"):
+            new_name += ".mp4"
+        update_user_cfg(chat_id, filename=new_name)
+        sess, _ = ensure_session_data(chat_id)
+        sess["filename"] = new_name
+        await message.reply_text(
+            f"✅ **ফাইলের নাম সেট হয়েছে:** `{new_name}`",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("⚙️ সেটিংস মেনু", callback_data="cfg_main")]
+            ])
+        )
+
+    elif mode == "setlog":
+        wait_msg = await message.reply_text("⏳ লগ চ্যানেল যাচাই করা হচ্ছে...")
+        try:
+            ch_id, title = await resolve_and_save_log_channel(
+                client, chat_id, message.text, forwarded_chat=message.forward_from_chat
+            )
+            await wait_msg.edit_text(
+                f"✅ **লগ চ্যানেল সফলভাবে সেট হয়েছে!**\n\n"
+                f"📢 **চ্যানেল:** `{title}`\n"
+                f"🆔 **ID:** `{ch_id}`",
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("📢 লগ মেনু", callback_data="cmd_log_menu")]
+                ])
+            )
+        except Exception as e:
+            await wait_msg.edit_text(
+                f"❌ **লগ চ্যানেল সেট করা যায়নি:** `{e}`\n\n"
+                "💡 নিশ্চিত করুন বট ওই চ্যানেলে Admin আছে। উদাহরণ: `-1001234567890`"
+            )
 
 
 @app.on_callback_query(filters.regex("^up_"))
@@ -1710,7 +2098,7 @@ async def handle_uptime_callbacks(client, callback_query: CallbackQuery):
 
     try:
         if data == "up_home":
-            user_uptime_input.discard(chat_id)
+            user_input_mode.pop(chat_id, None)
             text, buttons = build_uptime_main_panel()
             await callback_query.message.edit_text(text, reply_markup=buttons)
             await callback_query.answer()
@@ -1725,8 +2113,7 @@ async def handle_uptime_callbacks(client, callback_query: CallbackQuery):
                 pass
 
         elif data == "up_add":
-            user_wm_input.discard(chat_id)
-            user_uptime_input.add(chat_id)
+            user_input_mode[chat_id] = "uptime"
             await callback_query.message.edit_text(
                 "➕ **নতুন লিংক এড করুন (আনলিমিটেড)**\n\n"
                 "এখন চ্যাটে আপনার ওয়েবসাইট বা সার্ভিসের লিংক পাঠান।\n"
@@ -1739,7 +2126,7 @@ async def handle_uptime_callbacks(client, callback_query: CallbackQuery):
             await callback_query.answer()
 
         elif data.startswith("up_list:"):
-            user_uptime_input.discard(chat_id)
+            user_input_mode.pop(chat_id, None)
             page = int(data.split(":")[1])
             text, buttons = build_uptime_list_panel(page=page)
             try:
@@ -1839,7 +2226,6 @@ async def handle_video(client, message):
         progress_args=(status_msg, start_time, "📥 ডাউনলোড হচ্ছে...")
     )
 
-    # পেন্ডিং প্রোগ্রেস এডিট শেষ হওয়া পর্যন্ত ছোট্ট বিরতি
     await asyncio.sleep(0.2)
 
     if not file_path or not os.path.exists(file_path):
@@ -1856,28 +2242,132 @@ async def handle_video(client, message):
     has_thumb = (sess.get("thumb") and os.path.exists(sess["thumb"])) or bool(cfg.get("thumb_file_id"))
     thumb_status = "✅ সেট আছে" if has_thumb else "নেই (ছবি পাঠালে অটো সেট হবে)"
 
-    res_txt = RES_LABELS.get(cfg.get("resolution", "auto"), "Auto")
-    fps_txt = FPS_LABELS.get(cfg.get("fps", "auto"), "Auto")
-    wm_txt = cfg.get("watermark_text") or "নেই"
+    if cfg.get("mode") == "regular":
+        mode_line = "🚀 **মোড:** `Regular (শুধু নাম + লোগো, অতি দ্রুত)`"
+    else:
+        res_txt = RES_LABELS.get(cfg.get("resolution", "auto"), "Auto")
+        fps_txt = FPS_LABELS.get(cfg.get("fps", "auto"), "Auto")
+        wm_txt = cfg.get("watermark_text") or "নেই"
+        mode_line = f"🎛 **মোড (Pro):** `{res_txt}` | `{fps_txt}` | 🏷 `{wm_txt}`"
 
     buttons = InlineKeyboardMarkup([
         [
-            InlineKeyboardButton("⚙️ রেজুলেশন / FPS / কোয়ালিটি", callback_data="cfg_main"),
+            InlineKeyboardButton("🚀 Regular মোড", callback_data="cmd_mode_regular"),
+            InlineKeyboardButton("⚙️ Pro সেটিংস", callback_data="cfg_main"),
+        ],
+        [
             InlineKeyboardButton("🏷 ওয়াটারমার্ক", callback_data="cfg_wm_menu"),
-        ]
+            InlineKeyboardButton("📢 লগ চ্যানেল", callback_data="cmd_log_menu"),
+        ],
     ])
 
     await status_msg.edit_text(
         f"✅ ভিডিও **{len(sess['files'])}টি** যুক্ত হয়েছে।\n\n"
         f"📊 মোট সাইজ: `{used_mb:.2f} MB` (খালি: `{remaining_mb:.2f} MB`)\n"
         f"🖼 থাম্বেল: {thumb_status}\n"
-        f"📐 আউটপুট: `{res_txt}` | `{fps_txt}` | 🏷 `{wm_txt}`\n\n"
+        f"{mode_line}\n\n"
         "পরের ভিডিও পাঠান অথবা মার্জ করতে **Done** লিখুন।",
         reply_markup=buttons
     )
 
 
-# --- মূল মার্জিং প্রসেস (লাইভ প্রোগ্রেস + ফুল স্ক্রিন + ওয়াটারমার্ক) ---
+# --- FFmpeg প্রোগ্রেস মনিটর হেল্পার ---
+async def run_ffmpeg_with_live_progress(cmd, status_msg, total_duration, ui_header, meta_lines):
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE
+    )
+
+    stderr_lines = []
+
+    async def drain_stderr():
+        while True:
+            err_line = await proc.stderr.readline()
+            if not err_line:
+                break
+            stderr_lines.append(err_line.decode("utf-8", errors="ignore").strip())
+            if len(stderr_lines) > 25:
+                stderr_lines.pop(0)
+
+    stderr_task = asyncio.create_task(drain_stderr())
+
+    encode_start_time = time.time()
+    last_update_time = 0.0
+    speed_str = "1.0x"
+    enc_fps = "-"
+    current_secs = 0.0
+
+    while True:
+        line = await proc.stdout.readline()
+        if not line:
+            break
+
+        line_str = line.decode("utf-8", errors="ignore").strip()
+        if not line_str:
+            continue
+
+        if line_str.startswith("speed="):
+            s_val = line_str.split("=", 1)[1].strip()
+            if s_val and s_val != "N/A":
+                speed_str = s_val
+        elif line_str.startswith("fps="):
+            f_val = line_str.split("=", 1)[1].strip()
+            if f_val and f_val != "N/A":
+                enc_fps = f_val
+        elif line_str.startswith("out_time_us="):
+            val_str = line_str.split("=", 1)[1].strip()
+            if val_str.lstrip("-").isdigit():
+                current_secs = max(0.0, int(val_str) / 1_000_000)
+        elif line_str.startswith("out_time_ms="):
+            val_str = line_str.split("=", 1)[1].strip()
+            if val_str.lstrip("-").isdigit() and current_secs <= 0:
+                current_secs = max(0.0, int(val_str) / 1_000_000)
+        elif line_str.startswith("out_time="):
+            parsed_sec = parse_ffmpeg_time_to_sec(line_str.split("=", 1)[1])
+            if parsed_sec is not None:
+                current_secs = max(0.0, parsed_sec)
+
+        if line_str.startswith("progress="):
+            is_end = (line_str == "progress=end")
+            now = time.time()
+            if is_end or (now - last_update_time >= 3.0):
+                percent = 100.0 if is_end else min(99.5, (current_secs / total_duration) * 100)
+                elapsed = now - encode_start_time
+                if percent > 0.1 and not is_end:
+                    eta_secs = elapsed * (100.0 - percent) / percent
+                    eta_txt = format_time(eta_secs)
+                elif is_end:
+                    eta_txt = "00:00"
+                else:
+                    eta_txt = "হিসাব হচ্ছে..."
+
+                filled = int(percent / 10)
+                progress_blocks = "[{0}{1}]".format(
+                    "".join(["■" for _ in range(filled)]),
+                    "".join(["□" for _ in range(10 - filled)])
+                )
+
+                progress_ui = (
+                    f"{ui_header}\n\n"
+                    f"{progress_blocks} **{percent:.1f}%**\n"
+                    f"{meta_lines}\n"
+                    f"⏱ **ভিডিও সময়:** `{format_time(current_secs)}` / `{format_time(total_duration)}`\n"
+                    f"⏳ **অতিবাহিত:** `{format_time(elapsed)}` | **বাকি (ETA):** `{eta_txt}`\n"
+                    f"⚡ **স্পিড:** `{speed_str}` (`{enc_fps} fps`)"
+                )
+                try:
+                    await status_msg.edit_text(progress_ui)
+                    last_update_time = now
+                except (MessageNotModified, FloodWait, Exception):
+                    pass
+
+    await proc.wait()
+    await stderr_task
+    return proc.returncode, stderr_lines
+
+
+# --- মূল মার্জিং প্রসেস (Regular Fast Copy ও Pro Mode সহ) ---
 async def run_merge_process(client, target_msg, chat_id, allow_single=False):
     sess, cfg = ensure_session_data(chat_id)
     raw_items = sess.get("files", [])
@@ -1887,7 +2377,7 @@ async def run_merge_process(client, target_msg, chat_id, allow_single=False):
         if len(raw_items) == 1:
             await target_msg.reply_text(
                 "❌ মার্জ করতে কমপক্ষে **২টি** ভিডিও পাঠাতে হবে!\n"
-                "*(অথবা শুধু এই ১টি ভিডিও কনভার্ট/ওয়াটারমার্ক করতে চাইলে নিচের বাটনে চাপুন)*",
+                "*(অথবা শুধু এই ১টি ভিডিও প্রসেস করতে চাইলে নিচের বাটনে চাপুন)*",
                 reply_markup=InlineKeyboardMarkup([
                     [InlineKeyboardButton("🎬 এই ১টি ভিডিও প্রসেস করুন", callback_data="cfg_merge_now")]
                 ])
@@ -1896,7 +2386,6 @@ async def run_merge_process(client, target_msg, chat_id, allow_single=False):
             await target_msg.reply_text("❌ মার্জ করতে কমপক্ষে ২টি ভিডিও পাঠাতে হবে!")
         return
 
-    # মেসেজ অর্ডার অনুযায়ী সাজানো
     raw_items.sort(key=lambda x: x["msg_id"] if isinstance(x, dict) else 0)
     raw_files = [x["path"] if isinstance(x, dict) else x for x in raw_items]
     raw_files = [p for p in raw_files if os.path.exists(p)]
@@ -1905,188 +2394,200 @@ async def run_merge_process(client, target_msg, chat_id, allow_single=False):
         await target_msg.reply_text("❌ ফাইলগুলো খুঁজে পাওয়া যায়নি! অনুগ্রহ করে আবার ভিডিও পাঠান।")
         return
 
-    out_name_base = cfg.get("filename") or sess.get("filename") or f"merged_{chat_id}.mp4"
-    output_filename = os.path.join("downloads", f"out_{chat_id}_{int(time.time())}_{os.path.basename(out_name_base)}")
+    out_name_base = os.path.basename(cfg.get("filename") or sess.get("filename") or f"merged_{chat_id}.mp4")
+    job_dir = os.path.join("downloads", f"job_{chat_id}_{int(time.time())}")
+    os.makedirs(job_dir, exist_ok=True)
+    output_filename = os.path.join(job_dir, out_name_base)
+    concat_list_path = os.path.join(job_dir, "concat_list.txt")
 
     status_msg = await target_msg.reply_text("🔍 **ভিডিও তথ্য বিশ্লেষণ করা হচ্ছে... প্রোগ্রেস লোড হচ্ছে...**")
 
-    # সব ভিডিওর মেটাডাটা প্যারালালি প্রোব করা
     video_infos = await asyncio.gather(*[asyncio.to_thread(probe_video_info, f) for f in raw_files])
     total_duration = max(1.0, sum(v["duration"] for v in video_infos))
-
-    out_w, out_h, out_fps = compute_target_geometry(video_infos, cfg)
-    qual_key = cfg.get("quality", "balanced")
-    qual_label, crf_val, preset_val = QUAL_SETTINGS.get(qual_key, QUAL_SETTINGS["balanced"])
-    screen_mode = cfg.get("screen_mode", "fit")
-    wm_text = (cfg.get("watermark_text") or "").strip()
-    wm_status = f"`{wm_text}`" if wm_text else "নেই"
-    res_display = f"{out_w}x{out_h}"
+    is_regular = (cfg.get("mode", "pro") == "regular")
 
     try:
-        cmd = ["ffmpeg", "-y"]
-        filter_parts = []
-        concat_inputs = ""
+        success_done = False
+        err_tail = ""
+        used_mode_label = ""
 
-        for idx, file_path in enumerate(raw_files):
-            cmd.extend(["-i", file_path])
-            vinfo = video_infos[idx]
-            dur = vinfo["duration"]
-            has_aud = vinfo["has_audio"]
+        if is_regular:
+            # --- REGULAR MODE: শুধু নাম ও লোগো (কোনো FPS/কোয়ালিটি/ওয়াটারমার্ক নেই, অতি দ্রুত!) ---
+            out_w, out_h = video_infos[0]["width"], video_infos[0]["height"]
+            out_fps = int(round(video_infos[0].get("fps", 30)))
 
-            if screen_mode == "fill":
-                scale_chain = (
-                    f"scale={out_w}:{out_h}:force_original_aspect_ratio=increase,"
-                    f"crop={out_w}:{out_h}"
-                )
-            else:
-                scale_chain = (
-                    f"scale={out_w}:{out_h}:force_original_aspect_ratio=decrease,"
-                    f"pad={out_w}:{out_h}:(ow-iw)/2:(oh-ih)/2"
-                )
-
-            filter_parts.append(
-                f"[{idx}:v]{scale_chain},fps={out_fps},format=yuv420p,setsar=1,setpts=PTS-STARTPTS[v{idx}]"
+            same_specs = all(
+                v["width"] == out_w
+                and v["height"] == out_h
+                and v["vcodec"] == video_infos[0]["vcodec"]
+                and v["has_audio"] == video_infos[0]["has_audio"]
+                for v in video_infos
             )
 
-            if has_aud:
-                filter_parts.append(
-                    f"[{idx}:a]aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo,asetpts=PTS-STARTPTS[a{idx}]"
+            if same_specs:
+                with open(concat_list_path, "w", encoding="utf-8") as cf:
+                    for fp in raw_files:
+                        abs_p = os.path.abspath(fp).replace("'", "'\\''")
+                        cf.write(f"file '{abs_p}'\n")
+
+                copy_cmd = [
+                    "ffmpeg", "-y",
+                    "-f", "concat", "-safe", "0", "-i", concat_list_path,
+                    "-c", "copy",
+                    "-progress", "pipe:1", "-nostats",
+                    "-movflags", "+faststart",
+                    output_filename,
+                ]
+                rc, err_lines = await run_ffmpeg_with_live_progress(
+                    copy_cmd,
+                    status_msg,
+                    total_duration,
+                    "🚀 **Regular মোড: অতি দ্রুত মার্জিং চলছে (Stream Copy)...**",
+                    f"📐 **রেজুলেশন:** `{out_w}x{out_h}` (অরিজিনাল)\n🎬 **মোট ভিডিও:** `{len(raw_files)}টি` | 🚫 **নো ওয়াটারমার্ক/ফিল্টার**",
                 )
-            else:
-                filter_parts.append(
-                    f"anullsrc=channel_layout=stereo:sample_rate=44100,atrim=0:{dur:.3f},asetpts=PTS-STARTPTS[a{idx}]"
-                )
+                if rc == 0 and os.path.exists(output_filename) and os.path.getsize(output_filename) > 0:
+                    success_done = True
+                    used_mode_label = "🚀 Regular Fast Copy (শুধু নাম+লোগো)"
+                else:
+                    err_tail = "\n".join(err_lines[-5:])
 
-            concat_inputs += f"[v{idx}][a{idx}]"
-
-        if len(raw_files) == 1:
-            filter_parts.append("[v0]null[v_pre]")
-            filter_parts.append("[a0]anull[outa]")
-        else:
-            filter_parts.append(f"{concat_inputs}concat=n={len(raw_files)}:v=1:a=1[v_pre][outa]")
-
-        # ব্র্যান্ড ওয়াটারমার্ক (উপরে ডান কোনায় কালার ও এনিমেশন সহ)
-        wm_filter = build_watermark_filter("v_pre", "outv", cfg, out_w, out_h)
-        filter_parts.append(wm_filter)
-
-        filter_complex = ";".join(filter_parts)
-
-        cmd.extend([
-            "-filter_complex", filter_complex,
-            "-map", "[outv]",
-            "-map", "[outa]",
-            "-c:v", "libx264",
-            "-preset", preset_val,
-            "-crf", crf_val,
-            "-pix_fmt", "yuv420p",
-            "-threads", "0",
-            "-c:a", "aac",
-            "-b:a", "128k",
-            "-progress", "pipe:1",
-            "-nostats",
-            "-movflags", "+faststart",
-            output_filename
-        ])
-
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE
-        )
-
-        # stderr ব্যাকগ্রাউন্ডে রিড করা যাতে পাইপ ব্লক না হয় এবং এরর পাওয়া যায়
-        stderr_lines = []
-
-        async def drain_stderr():
-            while True:
-                err_line = await proc.stderr.readline()
-                if not err_line:
-                    break
-                stderr_lines.append(err_line.decode("utf-8", errors="ignore").strip())
-                if len(stderr_lines) > 25:
-                    stderr_lines.pop(0)
-
-        stderr_task = asyncio.create_task(drain_stderr())
-
-        encode_start_time = time.time()
-        last_update_time = 0.0  # প্রথম প্রোগ্রেসেই সাথে সাথে আপডেট হবে
-        speed_str = "1.0x"
-        enc_fps = "-"
-        current_secs = 0.0
-
-        while True:
-            line = await proc.stdout.readline()
-            if not line:
-                break
-
-            line_str = line.decode("utf-8", errors="ignore").strip()
-            if not line_str:
-                continue
-
-            if line_str.startswith("speed="):
-                s_val = line_str.split("=", 1)[1].strip()
-                if s_val and s_val != "N/A":
-                    speed_str = s_val
-            elif line_str.startswith("fps="):
-                f_val = line_str.split("=", 1)[1].strip()
-                if f_val and f_val != "N/A":
-                    enc_fps = f_val
-            elif line_str.startswith("out_time_us="):
-                val_str = line_str.split("=", 1)[1].strip()
-                if val_str.lstrip("-").isdigit():
-                    current_secs = max(0.0, int(val_str) / 1_000_000)
-            elif line_str.startswith("out_time_ms="):
-                val_str = line_str.split("=", 1)[1].strip()
-                if val_str.lstrip("-").isdigit() and current_secs <= 0:
-                    current_secs = max(0.0, int(val_str) / 1_000_000)
-            elif line_str.startswith("out_time="):
-                parsed_sec = parse_ffmpeg_time_to_sec(line_str.split("=", 1)[1])
-                if parsed_sec is not None:
-                    current_secs = max(0.0, parsed_sec)
-
-            if line_str.startswith("progress="):
-                is_end = (line_str == "progress=end")
-                now = time.time()
-                if is_end or (now - last_update_time >= 3.0):
-                    percent = 100.0 if is_end else min(99.5, (current_secs / total_duration) * 100)
-                    elapsed = now - encode_start_time
-                    if percent > 1.5 and not is_end:
-                        eta_secs = elapsed * (100.0 - percent) / percent
-                        eta_txt = format_time(eta_secs)
-                    elif is_end:
-                        eta_txt = "00:00"
+            if not success_done:
+                # ভিন্ন রেজুলেশন/কোডেক হলে মিনিমাম আল্ট্রাফাস্ট ফলোব্যাক (নো ওয়াটারমার্ক/কাস্টম FPS)
+                cmd = ["ffmpeg", "-y"]
+                filter_parts = []
+                concat_inputs = ""
+                for idx, file_path in enumerate(raw_files):
+                    cmd.extend(["-i", file_path])
+                    vinfo = video_infos[idx]
+                    dur = vinfo["duration"]
+                    filter_parts.append(
+                        f"[{idx}:v]scale={out_w}:{out_h}:force_original_aspect_ratio=decrease,"
+                        f"pad={out_w}:{out_h}:(ow-iw)/2:(oh-ih)/2,format=yuv420p,setsar=1,setpts=PTS-STARTPTS[v{idx}]"
+                    )
+                    if vinfo["has_audio"]:
+                        filter_parts.append(
+                            f"[{idx}:a]aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo,asetpts=PTS-STARTPTS[a{idx}]"
+                        )
                     else:
-                        eta_txt = "হিসাব হচ্ছে..."
+                        filter_parts.append(
+                            f"anullsrc=channel_layout=stereo:sample_rate=44100,atrim=0:{dur:.3f},asetpts=PTS-STARTPTS[a{idx}]"
+                        )
+                    concat_inputs += f"[v{idx}][a{idx}]"
 
-                    filled = int(percent / 10)
-                    progress_blocks = "[{0}{1}]".format(
-                        "".join(["■" for _ in range(filled)]),
-                        "".join(["□" for _ in range(10 - filled)])
+                if len(raw_files) == 1:
+                    filter_parts.append("[v0]null[outv]")
+                    filter_parts.append("[a0]anull[outa]")
+                else:
+                    filter_parts.append(f"{concat_inputs}concat=n={len(raw_files)}:v=1:a=1[outv][outa]")
+
+                cmd.extend([
+                    "-filter_complex", ";".join(filter_parts),
+                    "-map", "[outv]", "-map", "[outa]",
+                    "-c:v", "libx264", "-preset", "ultrafast", "-crf", "24",
+                    "-pix_fmt", "yuv420p", "-threads", "0",
+                    "-c:a", "aac", "-b:a", "128k",
+                    "-progress", "pipe:1", "-nostats",
+                    "-movflags", "+faststart",
+                    output_filename,
+                ])
+                rc, err_lines = await run_ffmpeg_with_live_progress(
+                    cmd,
+                    status_msg,
+                    total_duration,
+                    "🚀 **Regular মোড: দ্রুত মার্জিং চলছে...**",
+                    f"📐 **রেজুলেশন:** `{out_w}x{out_h}` (অরিজিনাল)\n🎬 **মোট ভিডিও:** `{len(raw_files)}টি` | 🚫 **নো ওয়াটারমার্ক/ফিল্টার**",
+                )
+                if rc == 0 and os.path.exists(output_filename) and os.path.getsize(output_filename) > 0:
+                    success_done = True
+                    used_mode_label = "🚀 Regular Mode (শুধু নাম+লোগো)"
+                else:
+                    err_tail = "\n".join(err_lines[-5:])
+
+            qual_label = "Original / Regular"
+            wm_status = "নেই (Regular মোড)"
+
+        else:
+            # --- PRO MODE: কাস্টম রেজুলেশন, FPS, কোয়ালিটি, স্ক্রিন মোড ও ওয়াটারমার্ক ---
+            out_w, out_h, out_fps = compute_target_geometry(video_infos, cfg)
+            qual_key = cfg.get("quality", "balanced")
+            qual_label, crf_val, preset_val = QUAL_SETTINGS.get(qual_key, QUAL_SETTINGS["balanced"])
+            screen_mode = cfg.get("screen_mode", "fit")
+            wm_text = (cfg.get("watermark_text") or "").strip()
+            wm_status = f"`{wm_text}`" if wm_text else "নেই"
+            res_display = f"{out_w}x{out_h}"
+
+            cmd = ["ffmpeg", "-y"]
+            filter_parts = []
+            concat_inputs = ""
+
+            for idx, file_path in enumerate(raw_files):
+                cmd.extend(["-i", file_path])
+                vinfo = video_infos[idx]
+                dur = vinfo["duration"]
+                has_aud = vinfo["has_audio"]
+
+                if screen_mode == "fill":
+                    scale_chain = (
+                        f"scale={out_w}:{out_h}:force_original_aspect_ratio=increase,"
+                        f"crop={out_w}:{out_h}"
+                    )
+                else:
+                    scale_chain = (
+                        f"scale={out_w}:{out_h}:force_original_aspect_ratio=decrease,"
+                        f"pad={out_w}:{out_h}:(ow-iw)/2:(oh-ih)/2"
                     )
 
-                    progress_ui = (
-                        f"⚙️ **ভিডিও মার্জ ও প্রসেসিং চলছে... (লাইভ)**\n\n"
-                        f"{progress_blocks} **{percent:.1f}%**\n"
-                        f"📐 **রেজুলেশন:** `{res_display}` | 🎞 **FPS:** `{out_fps}`\n"
-                        f"🎬 **মোট ভিডিও:** `{len(raw_files)}টি` | 🏷 **ওয়াটারমার্ক:** {wm_status}\n"
-                        f"⏱ **ভিডিও সময়:** `{format_time(current_secs)}` / `{format_time(total_duration)}`\n"
-                        f"⏳ **অতিবাহিত:** `{format_time(elapsed)}` | **বাকি (ETA):** `{eta_txt}`\n"
-                        f"⚡ **স্পিড:** `{speed_str}` (`{enc_fps} fps`)"
+                filter_parts.append(
+                    f"[{idx}:v]{scale_chain},fps={out_fps},format=yuv420p,setsar=1,setpts=PTS-STARTPTS[v{idx}]"
+                )
+
+                if has_aud:
+                    filter_parts.append(
+                        f"[{idx}:a]aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo,asetpts=PTS-STARTPTS[a{idx}]"
                     )
-                    try:
-                        await status_msg.edit_text(progress_ui)
-                        last_update_time = now
-                    except (MessageNotModified, FloodWait, Exception):
-                        pass
+                else:
+                    filter_parts.append(
+                        f"anullsrc=channel_layout=stereo:sample_rate=44100,atrim=0:{dur:.3f},asetpts=PTS-STARTPTS[a{idx}]"
+                    )
 
-        await proc.wait()
-        await stderr_task
+                concat_inputs += f"[v{idx}][a{idx}]"
 
-        if proc.returncode != 0 or not os.path.exists(output_filename) or os.path.getsize(output_filename) == 0:
-            err_tail = "\n".join(stderr_lines[-5:]) if stderr_lines else "Unknown FFmpeg Error"
+            if len(raw_files) == 1:
+                filter_parts.append("[v0]null[v_pre]")
+                filter_parts.append("[a0]anull[outa]")
+            else:
+                filter_parts.append(f"{concat_inputs}concat=n={len(raw_files)}:v=1:a=1[v_pre][outa]")
+
+            wm_filter = build_watermark_filter("v_pre", "outv", cfg, out_w, out_h)
+            filter_parts.append(wm_filter)
+
+            cmd.extend([
+                "-filter_complex", ";".join(filter_parts),
+                "-map", "[outv]", "-map", "[outa]",
+                "-c:v", "libx264", "-preset", preset_val, "-crf", crf_val,
+                "-pix_fmt", "yuv420p", "-threads", "0",
+                "-c:a", "aac", "-b:a", "128k",
+                "-progress", "pipe:1", "-nostats",
+                "-movflags", "+faststart",
+                output_filename,
+            ])
+
+            rc, err_lines = await run_ffmpeg_with_live_progress(
+                cmd,
+                status_msg,
+                total_duration,
+                "⚙️ **ভিডিও মার্জ ও প্রসেসিং চলছে... (লাইভ)**",
+                f"📐 **রেজুলেশন:** `{res_display}` | 🎞 **FPS:** `{out_fps}`\n🎬 **মোট ভিডিও:** `{len(raw_files)}টি` | 🏷 **ওয়াটারমার্ক:** {wm_status}",
+            )
+            if rc == 0 and os.path.exists(output_filename) and os.path.getsize(output_filename) > 0:
+                success_done = True
+                used_mode_label = "🎛 Pro Mode"
+            else:
+                err_tail = "\n".join(err_lines[-5:])
+
+        if not success_done:
             await status_msg.edit_text(
-                f"❌ **মার্জ ব্যর্থ হয়েছে!**\n\n"
-                f"কারণ:\n`{err_tail[:500]}`"
+                f"❌ **মার্জ ব্যর্থ হয়েছে!**\n\nকারণ:\n`{(err_tail or 'Unknown FFmpeg Error')[:500]}`"
             )
             return
 
@@ -2094,9 +2595,10 @@ async def run_merge_process(client, target_msg, chat_id, allow_single=False):
         await status_msg.edit_text("📤 মার্জ সফল! এখন হাই-স্পিডে টেলিগ্রামে আপলোড হচ্ছে...")
         out_info = await asyncio.to_thread(probe_video_info, output_filename)
         duration = max(1, int(out_info["duration"]))
+        final_w = out_info["width"] or out_w
+        final_h = out_info["height"] or out_h
         upload_start = time.time()
 
-        # থাম্বেল নিশ্চিত করা (MongoDB file_id থাকলে রিস্টার্টের পরও রিকভার করবে)
         thumb_path = sess.get("thumb")
         if not thumb_path or not os.path.exists(thumb_path):
             saved_fid = cfg.get("thumb_file_id")
@@ -2115,27 +2617,37 @@ async def run_merge_process(client, target_msg, chat_id, allow_single=False):
         file_size_mb = os.path.getsize(output_filename) / (1024 * 1024)
         final_caption = (
             f"🎬 **মার্জ সম্পন্ন হয়েছে!**\n\n"
-            f"📁 **ফাইলের নাম:** `{os.path.basename(out_name_base)}`\n"
+            f"⚡ **মোড:** `{used_mode_label}`\n"
+            f"📁 **ফাইলের নাম:** `{out_name_base}`\n"
             f"🎞 **মোট ভিডিও:** `{len(raw_files)}টি`\n"
-            f"📐 **রেজুলেশন:** `{out_w}x{out_h}` | **FPS:** `{out_fps}`\n"
+            f"📐 **রেজুলেশন:** `{final_w}x{final_h}` | **FPS:** `{out_fps}`\n"
             f"💎 **কোয়ালিটি:** `{qual_label}`\n"
             f"🏷 **ওয়াটারমার্ক:** {wm_status}\n"
             f"📊 **সাইজ:** `{file_size_mb:.2f} MB`\n"
             f"⏱ **সময়:** `{format_time(duration)}`"
         )
 
-        await target_msg.reply_video(
+        sent_video = await target_msg.reply_video(
             video=output_filename,
-            file_name=os.path.basename(out_name_base),
             duration=duration,
-            width=out_w,
-            height=out_h,
+            width=final_w,
+            height=final_h,
             thumb=thumb_path,
             supports_streaming=True,
             caption=final_caption,
             progress=progress_bar,
             progress_args=(status_msg, upload_start, "📤 আপলোড হচ্ছে...")
         )
+
+        # লগ চ্যানেলে অটো সেভ (/setlog সেট করা থাকলে)
+        log_ch = cfg.get("log_channel")
+        if log_ch and sent_video:
+            try:
+                user_tag = target_msg.chat.first_name or target_msg.chat.title or str(chat_id)
+                log_cap = f"{final_caption}\n\n👤 **ইউজার:** `{user_tag}` (`{chat_id}`)"
+                await sent_video.copy(log_ch, caption=log_cap)
+            except Exception as log_err:
+                print(f"⚠️ লগ চ্যানেলে পাঠাতে ব্যর্থ ({log_ch}): {log_err}")
 
         await asyncio.sleep(0.3)
         try:
@@ -2147,7 +2659,6 @@ async def run_merge_process(client, target_msg, chat_id, allow_single=False):
         await target_msg.reply_text(f"❌ এরর দেখা দিয়েছে: `{str(e)}`")
 
     finally:
-        # ফাইল ডিলিট ও ক্লিনআপ (সেট করা থাম্বেল অটো-রিমুভ হবে না, পরের মার্জেও কাজ করবে)
         if chat_id in user_data:
             for item in user_data[chat_id].get("files", []):
                 path = item["path"] if isinstance(item, dict) else item
@@ -2159,9 +2670,15 @@ async def run_merge_process(client, target_msg, chat_id, allow_single=False):
             user_data[chat_id]["files"] = []
             user_data[chat_id]["total_size"] = 0
 
-        if os.path.exists(output_filename):
+        for f_clean in (output_filename, concat_list_path):
+            if os.path.exists(f_clean):
+                try:
+                    os.remove(f_clean)
+                except Exception:
+                    pass
+        if os.path.exists(job_dir):
             try:
-                os.remove(output_filename)
+                os.rmdir(job_dir)
             except Exception:
                 pass
 
@@ -2170,9 +2687,37 @@ async def run_merge_process(client, target_msg, chat_id, allow_single=False):
 @app.on_message(filters.text & filters.regex("(?i)^done$"))
 async def merge_videos_done(client, message):
     chat_id = message.chat.id
-    user_uptime_input.discard(chat_id)
-    user_wm_input.discard(chat_id)
+    user_input_mode.pop(chat_id, None)
     await run_merge_process(client, message, chat_id, allow_single=False)
+
+
+# --- বটের সব কমান্ড অটো সেটআপ ---
+async def register_bot_commands():
+    commands = [
+        BotCommand("start", "বট চালু ও মূল মেনু"),
+        BotCommand("regular", "অতি ফাস্ট মোড (শুধু নাম ও লোগো)"),
+        BotCommand("pro", "প্রো মোড (রেজুলেশন, FPS ও ওয়াটারমার্ক)"),
+        BotCommand("settings", "কোয়ালিটি, রেজুলেশন ও FPS সেটিংস"),
+        BotCommand("quality", "ভিডিও কোয়ালিটি সেট করুন"),
+        BotCommand("res", "রেজুলেশন সেট করুন"),
+        BotCommand("fps", "FPS সেট করুন"),
+        BotCommand("watermark", "ওয়াটারমার্ক কন্ট্রোল প্যানেল"),
+        BotCommand("addwatermark", "ব্র্যান্ড ওয়াটারমার্ক এড করুন"),
+        BotCommand("delwatermark", "ওয়াটারমার্ক ডিলিট করুন"),
+        BotCommand("setname", "ফাইলের নাম পরিবর্তন করুন"),
+        BotCommand("delthumb", "সেট করা থাম্বেল/লোগো মুছুন"),
+        BotCommand("setlog", "ফাইল সেভের লগ চ্যানেল সেট করুন"),
+        BotCommand("dellog", "লগ চ্যানেল ডিলিট করুন"),
+        BotCommand("uptime", "অটো আপটাইম রোবট প্যানেল"),
+        BotCommand("detuptaime", "আপটাইম লিংক ডিটেইলস ও ডিলিট"),
+        BotCommand("commands", "সব কমান্ড ও বাটন মেনু"),
+        BotCommand("cancel", "চলমান ভিডিও কিউ বাতিল করুন"),
+    ]
+    try:
+        await app.set_bot_commands(commands)
+        print("✅ টেলিগ্রাম বটের সব কমান্ড অটোমেটিক সেট হয়েছে!")
+    except Exception as e:
+        print(f"⚠️ কমান্ড অটো সেটআপ ওয়ার্নিং: {e}")
 
 
 # --- ২৪/৭ নেভার-স্টপ অটো-রিকভারি রানার ---
@@ -2183,6 +2728,7 @@ async def start_bot_forever():
     while True:
         try:
             await app.start()
+            await register_bot_commands()
             print(
                 f"🚀 বট সম্পূর্ণভাবে ফিক্সড, হাই-স্পিড ও ২৪/৭ মোডে প্রস্তুত! "
                 f"(TgCrypto: {'ON' if HAS_TGCRYPTO else 'OFF'} | "

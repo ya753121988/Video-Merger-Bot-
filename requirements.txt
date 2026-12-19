@@ -1,5 +1,7 @@
 pyrogram
 tgcrypto
-aiohttp
 uvloop
+aiohttp
+pymongo[srv]
+dnspython
 static-ffmpeg
